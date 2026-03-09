@@ -7,18 +7,71 @@ import torchvision.models as models
 import time
 import argparse
 
-parser = argparse.ArgumentParser(description="Testing CUDA Graphs.")
+parser = argparse.ArgumentParser(description="Testing CUDA/SYCL Graphs.")
 parser.add_argument("--graphs", action="store_true", help="Use CUDA Graphs.")
 parser.add_argument("--profiler", action="store_true", help="Use profiler.")
 parser.add_argument("--logs", action="store_true", help="Log if cuda graphs are used or not.")  # alternatively set TORCH_LOGS="inductor,cuda_graphs"
 parser.add_argument("--autographs", action="store_true", help="Automatic use of graphs in torch.compile and with kernel fusions")
+parser.add_argument("--compile", action="store_true", help="Call compile on model")
 parser.add_argument("--iter", type=int, default=3000, help="Number of iterations")
+parser.add_argument("--device", type=str, choices=['xpu', 'cuda'], default='xpu', help="Which backend to use.")
 parser.add_argument("--model", type=str, choices=['resnet', 'transformer', 'retina'], default='resnet', help="Which model to use.")
+parser.add_argument("--retina-size", type=int, default=224, help="retina input size")
+parser.add_argument("--skip-consistency-check", action="store_true", help="Skip graph vs eager consistency check when using --graphs.")
 args = parser.parse_args()
+
+
+def _compare_outputs(ref, graph_out, *, rtol=1e-2, atol=1e-3, name="output"):
+    """Compare reference (eager) and graph outputs. Raises AssertionError on mismatch."""
+    if isinstance(ref, torch.Tensor):
+        ok = (
+            torch.allclose(ref, graph_out, rtol=rtol, atol=atol)
+            if ref.is_floating_point()
+            else torch.equal(ref, graph_out)
+        )
+        assert ok, f"{name}: graph output does not match eager (rtol={rtol}, atol={atol})"
+        return
+    if isinstance(ref, (list, tuple)):
+        assert len(ref) == len(graph_out), f"{name}: length mismatch {len(ref)} vs {len(graph_out)}"
+        for i, (r, g) in enumerate(zip(ref, graph_out)):
+            if isinstance(r, dict):
+                assert set(r.keys()) == set(g.keys()), f"{name}[{i}]: dict keys mismatch"
+                for k in r:
+                    if isinstance(r[k], torch.Tensor):
+                        ok = (
+                            torch.allclose(r[k], g[k], rtol=rtol, atol=atol)
+                            if r[k].is_floating_point()
+                            else torch.equal(r[k], g[k])
+                        )
+                        assert ok, f"{name}[{i}].{k}: graph does not match eager"
+                    else:
+                        assert r[k] == g[k], f"{name}[{i}].{k}: graph does not match eager"
+            else:
+                _compare_outputs(r, g, rtol=rtol, atol=atol, name=f"{name}[{i}]")
+        return
+    raise TypeError(f"{name}: unsupported output type {type(ref)}")
+
 
 torch.set_float32_matmul_precision('high')
 
-device = "cuda"
+class Backend:
+    def __init__(self):
+        if args.device == 'cuda':
+            self.synchronize = torch.cuda.synchronize
+            self.create_graph = torch.cuda.CUDAGraph
+            self.graph = torch.cuda.graph
+            self.empty_cache = torch.cuda.empty_cache
+        elif args.device == 'xpu':
+            assert torch.xpu.is_available()
+            self.synchronize = torch.xpu.synchronize
+            self.create_graph = torch.xpu.XPUGraph
+            self.graph = torch.xpu.graph
+            self.empty_cache = torch.xpu.empty_cache
+        else:
+            raise RuntimeError(f"unknown backend {args.device}")
+
+
+backend = Backend()
 
 if args.logs:
     import torch._logging
@@ -30,7 +83,7 @@ if args.logs:
 if args.model == 'resnet':
     # CNN - convolutional net
     print("resnet50 model to device")
-    model = models.resnet50().to(device).eval()
+    model = models.resnet50().to(args.device).eval()
 elif args.model == 'transformer':
     import timm
     # vit: Vision Transformer
@@ -39,9 +92,9 @@ elif args.model == 'transformer':
     # 224: expected image resolution
     # like in NLP: layernorm, attention, matmul, softmax, matmul, mlp. gelu - many small kernels
     
-    model = timm.create_model("vit_base_patch16_224", pretrained=False).cuda().eval()
+    model = timm.create_model("vit_base_patch16_224", pretrained=True).to(args.device).eval()
 elif args.model == 'retina':
-    model = models.detection.retinanet_resnet50_fpn(weights=None)
+    model = models.detection.retinanet_resnet50_fpn(pretrained=True).to(args.device).eval()
 else:
     raise RuntimeError(f"unknown model {args.model}")
 
@@ -49,9 +102,11 @@ else:
 if args.autographs:
     print("compile it with reduce-overhead")
     torch.compile(model, mode="reduce-overhead")
-else:
+elif args.compile:
     print("compile it")
     model = torch.compile(model)
+else:
+    print("skipping compile")
 
 # look for https://docs.pytorch.org/docs/stable/generated/torch.compile.html
 # torch._inductor.list_mode_options()
@@ -60,10 +115,13 @@ else:
 
 print("fill random")  # one image in a batch 3 channels, 224x224 pixels
 if args.model == 'retina':
-    static_x = torch.randn(3,800,800,device=device)
+    size =  args.retina_size
+    static_x = torch.randn(3,size,size,device=args.device)
     x = [static_x]
+    is_list_input = True
 else:
-    x = torch.randn(1, 3, 224, 224, device=device)
+    x = torch.randn(1, 3, 224, 224, device=args.device)
+    is_list_input = False
 
 schedule = torch.profiler.schedule(
     wait=10, warmup=20, active=60, repeat=1)
@@ -73,18 +131,30 @@ for _ in range(50):
     model(x)
     
 print("synchronize after warmup")
-torch.cuda.synchronize()
+backend.synchronize()
+backend.empty_cache()
 
 N = args.iter
 
 if args.graphs:
+    if not args.skip_consistency_check:
+        ref_y = model(x)
+        backend.synchronize()
+
     print("prepare graph")
-    g = torch.cuda.CUDAGraph()
+    g = backend.create_graph()
 
-    static_x = x.clone()
+    if is_list_input:
+        static_x = [x[0].clone()]
+    else:
+        static_x = x.clone()
 
-    with torch.cuda.graph(g):
+    with backend.graph(g):
         static_y = model(static_x)
+
+    if not args.skip_consistency_check:
+        _compare_outputs(ref_y, static_y, name="graph vs eager")
+        print("consistency check passed (graph vs eager)")
 
     print(f"graph case: start {N} iterations measured")
     start = time.time()
@@ -92,12 +162,18 @@ if args.graphs:
     if args.profiler:
         with torch.profiler.profile(schedule=schedule, acc_events=True, activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
             for _ in range(N):
-                static_x.copy_(x)
+                if is_list_input:
+                    static_x[0].copy_(x[0])
+                else:
+                    static_x.copy_(x)
                 g.replay()
                 prof.step()
     else:
         for _ in range(N):
-            static_x.copy_(x)
+            if is_list_input:
+                static_x[0].copy_(x[0])
+            else:
+                static_x.copy_(x)
             g.replay()
             
 else:
@@ -115,7 +191,7 @@ else:
             model(x)
         
 
-torch.cuda.synchronize()
+backend.synchronize()
 end_time = time.time()
 
 if args.profiler:
